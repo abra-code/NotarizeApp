@@ -7,6 +7,10 @@ if [ -z "$target" ]; then
     "$alert_tool" --level caution --title "Notarize" "Choose an app or installer package first."
     exit 0
 fi
+if [ "$(current_kind)" = "zip" ]; then
+    "$alert_tool" --level caution --title "Notarize" "A zip archive is never signed here. Sign its contents before making the zip; Notarize checks them when it notarizes the zip."
+    exit 0
+fi
 identity="$(selected_identity)"
 if [ -z "$identity" ]; then
     # Sign Only never skips a signature that is already correct - but with no

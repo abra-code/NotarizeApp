@@ -71,7 +71,22 @@ if made_release_copy; then
 	append_log "Copied to output folder: $work"
 fi
 
-if [ -z "$identity" ]; then
+if [ "$kind" = "zip" ]; then
+	# A zip is never signed here (see check_zip_contents): the signing stage
+	# checks what is inside instead, and the identity picker plays no part.
+	set_status "Checking the contents of the zip..."
+	append_log "--- Checking the zip (its contents are checked, not signed) ---"
+	check_zip_contents "$work"
+	if [ "$?" != "0" ]; then
+		rail_set "$RAIL_SIGN_ID" failed
+		set_status "The zip holds something the notary service or Gatekeeper would refuse."
+		"$alert_tool" --level stop --title "Notarize" "Something in the zip is not signed for distribution, so it was not uploaded. Sign it and make the zip again; Notarize does not sign inside a zip. See the log."
+		finish
+		exit 0
+	fi
+	rail_set "$RAIL_SIGN_ID" done
+	append_log "-----------------------"
+elif [ -z "$identity" ]; then
 	# Nothing to sign with, or nothing the developer wants signed. Notarizing
 	# does not require a certificate here - only a target already signed with a
 	# Developer ID does - so check what is there rather than refusing outright.
@@ -179,12 +194,15 @@ if [ "$?" != "0" ]; then
     exit 0
 fi
 
-# 2. Prepare the upload. An app has to be zipped; the notary service takes a
-# flat package as it is.
+# 2. Prepare the upload. An app or a bare program has to be zipped; the notary
+# service takes a flat package or a zip as it is.
 rail_set "$RAIL_SUBMIT_ID" running
 if [ "$kind" = "pkg" ]; then
     set_status "Preparing the upload..."
     append_log "Uploading the package itself; no archive needed."
+elif [ "$kind" = "zip" ]; then
+    set_status "Preparing the upload..."
+    append_log "Uploading the zip itself, as it is."
 else
     set_status "Packaging for upload..."
     append_log "Packaging for upload..."
@@ -231,35 +249,79 @@ if [ "$status" != "Accepted" ]; then
 fi
 rail_set "$RAIL_SUBMIT_ID" done
 
-# 4. Staple the ticket
+# 4. Staple the ticket. A bare program has nowhere to hold one; a zip cannot
+# hold one either, so its apps are stapled and the zip is rebuilt around them.
 rail_set "$RAIL_STAPLE_ID" running
 set_status "Stapling notarization ticket..."
-staple_app "$work"
-if [ "$?" != "0" ]; then
-	rail_set "$RAIL_STAPLE_ID" failed
-	set_status "Stapling failed."
-	"$alert_tool" --level stop --title "Notarize" "Stapling the ticket failed. See the log."
-	finish
-	exit 0
-fi
-rail_set "$RAIL_STAPLE_ID" done
+stapled="yes"
+case "$kind" in
+	tool)
+		append_log "Stapling skipped: a program outside a bundle has nowhere to hold a ticket. Gatekeeper looks the ticket up online the first time the program is opened."
+		rail_set "$RAIL_STAPLE_ID" skipped
+		stapled="no"
+		;;
+	zip)
+		staple_zip "$work"
+		staple_rc=$?
+		if [ "$staple_rc" = "2" ]; then
+			rail_set "$RAIL_STAPLE_ID" skipped
+			stapled="no"
+		elif [ "$staple_rc" != "0" ]; then
+			rail_set "$RAIL_STAPLE_ID" failed
+			set_status "Stapling failed."
+			"$alert_tool" --level stop --title "Notarize" "Stapling the apps in the zip failed. The zip is notarized but left as it was. See the log."
+			finish
+			exit 0
+		else
+			rail_set "$RAIL_STAPLE_ID" done
+		fi
+		;;
+	*)
+		staple_app "$work"
+		if [ "$?" != "0" ]; then
+			rail_set "$RAIL_STAPLE_ID" failed
+			set_status "Stapling failed."
+			"$alert_tool" --level stop --title "Notarize" "Stapling the ticket failed. See the log."
+			finish
+			exit 0
+		fi
+		rail_set "$RAIL_STAPLE_ID" done
+		;;
+esac
 show_view "$REVEAL_BTN_ID" 1
 
-# 5. Final Gatekeeper assessment.
+# 5. Final Gatekeeper assessment, of what users will get: for a zip, its
+# contents as they unpack now.
 rail_set "$RAIL_VALIDATE_ID" running
-run_spctl "$work"
+if [ "$kind" = "zip" ]; then
+    validate_zip "$work"
+else
+    run_spctl "$work"
+fi
 if [ "$?" = "0" ]; then
     rail_set "$RAIL_VALIDATE_ID" done
-    append_log "Done. Accepted, stapled, and ready at: $work"
+    if [ "$stapled" = "yes" ]; then
+        append_log "Done. Accepted, stapled, and ready at: $work"
+    else
+        append_log "Done. Accepted, and ready at: $work"
+    fi
     set_status "Done. Notarized and ready for distribution."
     "$notify_tool" --title "Notarize" "$(/usr/bin/basename "$target") is notarized and ready."
 else
-    # The ticket is stapled but Gatekeeper still refused the result. Saying
-    # "ready for distribution" here would contradict the log and the red rail
-    # icon, and this is exactly the outcome someone needs to be told about.
+    # Notarized, but Gatekeeper still refused the result. Saying "ready for
+    # distribution" here would contradict the log and the red rail icon, and
+    # this is exactly the outcome someone needs to be told about.
     rail_set "$RAIL_VALIDATE_ID" failed
-    append_log "WARNING: stapled, but Gatekeeper did not accept the result. See the assessment above."
-    set_status "Stapled, but Gatekeeper rejected it."
-    "$notify_tool" --title "Notarize" "$(/usr/bin/basename "$target") was stapled, but Gatekeeper rejected it."
+    outcome="notarized"
+    if [ "$stapled" = "yes" ]; then
+        outcome="stapled"
+    fi
+    append_log "WARNING: $outcome, but Gatekeeper did not accept the result. See the assessment above."
+    if [ "$stapled" = "yes" ]; then
+        set_status "Stapled, but Gatekeeper rejected it."
+    else
+        set_status "Notarized, but Gatekeeper rejected it."
+    fi
+    "$notify_tool" --title "Notarize" "$(/usr/bin/basename "$target") was $outcome, but Gatekeeper rejected it."
 fi
 finish

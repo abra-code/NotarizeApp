@@ -290,6 +290,9 @@ sig_record() { # <path>
 #   sig_set /x/A.app --no-runtime             no hardened runtime
 #   sig_set /x/A.app --no-timestamp           no secure timestamp
 #   sig_set /x/A.app --adhoc                  ad-hoc: seals, but no certificate
+#   sig_set /x/tool --linker                  the ad-hoc signature the linker
+#                                             writes: no certificate, and an
+#                                             identifier made up from the name
 #   sig_set /x/A.app --verify-rc 1            --verify fails
 #   sig_set /x/A.app --entitlements <file>    what -d --entitlements returns
 #
@@ -300,7 +303,7 @@ sig_set() { # <path> [option ...]
     shift
     local record="$(sig_record "$path")"
     local authority="Developer ID Application: Test Developer (TEAMID1234)"
-    local runtime=yes timestamp=yes adhoc=no verify_rc="" entitlements=""
+    local runtime=yes timestamp=yes adhoc=no linker=no verify_rc="" entitlements=""
 
     while [ "$#" -gt 0 ]; do
         case "$1" in
@@ -308,6 +311,7 @@ sig_set() { # <path> [option ...]
             --no-runtime) runtime=no; shift ;;
             --no-timestamp) timestamp=no; shift ;;
             --adhoc) adhoc=yes; shift ;;
+            --linker) adhoc=yes; linker=yes; shift ;;
             --verify-rc) verify_rc="$2"; shift 2 ;;
             --entitlements) entitlements="$2"; shift 2 ;;
             *) printf 'sig_set: unknown option %s\n' "$1" >&2; return 1 ;;
@@ -318,7 +322,11 @@ sig_set() { # <path> [option ...]
     /bin/mkdir -p "$record"
     {
         printf 'Executable=%s\n' "$path"
-        printf 'Identifier=fake.%s\n' "$(/usr/bin/basename "$path")"
+        if [ "$linker" = "yes" ]; then
+            printf 'Identifier=%s-55554944a1b2c3d4\n' "$(/usr/bin/basename "$path")"
+        else
+            printf 'Identifier=fake.%s\n' "$(/usr/bin/basename "$path")"
+        fi
         printf 'Format=bundle with Mach-O universal\n'
         if [ "$adhoc" = "yes" ]; then
             # An ad-hoc signature has no Authority line at all and says so on a
@@ -333,7 +341,9 @@ sig_set() { # <path> [option ...]
             printf 'Authority=Apple Root CA\n'
         fi
         [ "$timestamp" = "yes" ] && printf 'Timestamp=9 Aug 2026 at 00:00:00\n'
-        if [ "$runtime" = "yes" ]; then
+        if [ "$linker" = "yes" ]; then
+            printf 'CodeDirectory v=20400 flags=0x20002(adhoc,linker-signed) hashes=42+0\n'
+        elif [ "$runtime" = "yes" ]; then
             printf 'CodeDirectory v=20500 flags=0x10000(runtime) hashes=42+7\n'
         else
             printf 'CodeDirectory v=20500 flags=0x0(none) hashes=42+7\n'
@@ -814,6 +824,64 @@ make_entitlements() { # <file-name> [key ...] -> prints the path
         printf '</dict>\n</plist>\n'
     } > "$file"
     printf '%s' "$file"
+}
+
+# A minimal Mach-O file: the 32-byte header of a 64-bit arm64 image and nothing
+# else. Enough for file(1), which is what macho_kind_of reads and what
+# target_kind_of decides a bare program by, and not something that could ever
+# run. Written byte for byte rather than copied from the system, so the suite
+# depends on nothing being installed. filetype 2 is MH_EXECUTE, 6 is MH_DYLIB.
+make_macho() { # <path> <filetype: 2|6>
+    printf '\317\372\355\376\014\000\000\001\000\000\000\000\00'"$2"'\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000' > "$1"
+}
+
+# A bare command line program. Prints the path.
+make_tool() { # <name> [dest-dir]
+    local tool="${2:-$OMCTEST_WORK}/$1"
+    /bin/rm -f "$tool"
+    make_macho "$tool" 2
+    /bin/chmod +x "$tool"
+    printf '%s' "$tool"
+}
+
+# A dynamic library. Prints the path.
+make_library() { # <name> [dest-dir]
+    local library="${2:-$OMCTEST_WORK}/$1"
+    /bin/rm -f "$library"
+    make_macho "$library" 6
+    printf '%s' "$library"
+}
+
+# A zip of a folder, made the way release scripts make one: ditto with the
+# folder as the archive's top level and extended attributes in __MACOSX.
+# Built for real - the applet unpacks and rebuilds it with ditto, and a stub
+# would leave every check of that untested. Prints the path.
+make_zip() { # <name.zip> <folder>
+    local zip="$OMCTEST_WORK/$1"
+    /bin/rm -f "$zip"
+    /usr/bin/ditto -c -k --sequesterRsrc --keepParent "$2" "$zip" || return 1
+    printf '%s' "$zip"
+}
+
+# Unpack a zip where the applet will unpack it, and print that folder.
+#
+# Signatures in the fake world are keyed by resolved path, and a path that does
+# not exist yet cannot be resolved - so a record written for an item before the
+# applet unpacks it would be keyed by a different spelling of the same path,
+# and the fake would answer "not signed at all" about an item the test signed.
+# Unpacking first makes the paths real; the applet then unpacks to the same
+# place. Call after arm_window, which wipes the state directory.
+zip_preview() { # <zip>
+    local dir="$(state_dir_path)/zip-contents"
+    /bin/rm -rf "$dir"
+    /bin/mkdir -p "$dir"
+    /usr/bin/ditto -x -k "$1" "$dir"
+    printf '%s' "$dir"
+}
+
+# The sorted entry list of a zip, for "the rebuilt zip has the same entries".
+zip_entries() { # <zip>
+    /usr/bin/zipinfo -1 "$1" 2>/dev/null | /usr/bin/sort
 }
 
 # Assert-then-wipe. ui_reset DELETES unknown_ids.log, suspect_writes.log and

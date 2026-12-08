@@ -123,7 +123,7 @@ itest_run Notarize --file "$NOTES" > /dev/null
 itest_wait_idle 60
 other="$(itest_new_window "$before")"
 check "a second window" "yes" "$([ -n "$other" ] && printf yes || printf no)"
-check "naming the way out" "Nothing to notarize. Drop a .app or a flat .pkg on the Notarize icon." \
+check "naming the way out" "Nothing to notarize. Drop an app, a package, a zip archive or a program on the Notarize icon." \
     "$(itest_value "$other" "$STATUS_ID")"
 check "with Notarize disabled" "true" "$(property "$other" "$NOTARIZE_BTN_ID" disabled)"
 check "the first window kept its target" "$ITEST_APP" "$(/bin/cat "$(state_of "$window")/target.txt" 2>/dev/null)"

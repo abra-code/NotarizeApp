@@ -14,6 +14,12 @@
 #   -d --entitlements   the embedded entitlements plist, on STDOUT, because that
 #                       is where the applet redirects it to a file.
 #   --verify            an exit code and nothing else.
+#   --sign <identity>   sign a bare program (sign_tool). Writes the record a
+#                       later -dvv reads: the identity as the authority, the
+#                       hardened runtime only if --options runtime was passed,
+#                       a timestamp only if --timestamp was, and the
+#                       entitlements file it was given. Fails with the code in
+#                       codesign.sign.rc, leaving the record alone.
 #
 # A path with no record is an unsigned item: -dvv says so and fails, --verify
 # fails. That is the default, so a test only has to describe the signatures it
@@ -32,20 +38,71 @@ sig_dir="$fake_dir/sig"
 # loudly rather than guessing at it.
 path=""
 mode="display"
+sign_identity=""
+sign_runtime="no"
+sign_timestamp="no"
+sign_entitlements=""
+sign_identifier=""
+want=""
+# A signing call is known from its --sign alone, wherever it falls: its
+# --entitlements names the file to sign with, not a request to print them, and
+# may come before --sign.
+for arg in "$@"; do
+    [ "$arg" = "--sign" ] && mode="sign"
+done
 for arg in "$@"; do
     path="$arg"
+    case "$want" in
+        sign) sign_identity="$arg"; want=""; continue ;;
+        options) case "$arg" in *runtime*) sign_runtime="yes" ;; esac; want=""; continue ;;
+        entitlements) sign_entitlements="$arg"; want=""; continue ;;
+    esac
+    case "$arg" in
+        --sign) want="sign" ;;
+        --options) want="options" ;;
+        --timestamp) sign_timestamp="yes" ;;
+        --identifier=*) sign_identifier="${arg#--identifier=}" ;;
+    esac
+    if [ "$mode" = "sign" ] && [ "$arg" = "--entitlements" ]; then
+        want="entitlements"
+        continue
+    fi
     # Compared for equality against each argument in turn, not matched as a
     # substring of the joined argument list: a path is user data here, and a
     # bundle living in a directory called "--verify" must not change what this
     # tool thinks it was asked.
     case "$arg" in
-        --entitlements) mode="entitlements" ;;
+        --entitlements) [ "$mode" = "sign" ] || mode="entitlements" ;;
         --verify) mode="verify" ;;
     esac
 done
 record="$sig_dir/$(fake_key "$path")"
 
 case "$mode" in
+    sign)
+        rc="$(fake_rc "$fake_dir/codesign.sign.rc" 0)"
+        [ "$rc" = "0" ] || exit "$rc"
+        /bin/rm -rf "$record"
+        /bin/mkdir -p "$record"
+        {
+            printf 'Executable=%s\n' "$path"
+            printf 'Identifier=%s\n' "${sign_identifier:-$(/usr/bin/basename "$path")}"
+            printf 'Format=Mach-O thin (arm64)\n'
+            printf 'Authority=%s\n' "$sign_identity"
+            printf 'Authority=Developer ID Certification Authority\n'
+            printf 'Authority=Apple Root CA\n'
+            [ "$sign_timestamp" = "yes" ] && printf 'Timestamp=9 Aug 2026 at 00:00:00\n'
+            if [ "$sign_runtime" = "yes" ]; then
+                printf 'CodeDirectory v=20500 flags=0x10000(runtime) hashes=42+7\n'
+            else
+                printf 'CodeDirectory v=20500 flags=0x0(none) hashes=42+7\n'
+            fi
+        } > "$record/info"
+        if [ -n "$sign_entitlements" ]; then
+            /bin/cp "$sign_entitlements" "$record/entitlements"
+        fi
+        exit 0
+        ;;
     entitlements)
         if [ -f "$record/entitlements" ]; then
             /bin/cat "$record/entitlements"

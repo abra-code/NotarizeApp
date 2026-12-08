@@ -23,7 +23,7 @@ check_status "init ran" 0
 # That makes the status line the ONLY place a no-target window can say so, and
 # the only place it can say how to get one - by opening a new window.
 check "the status line names the way out" \
-    "Nothing to notarize. Drop a .app or a flat .pkg on the Notarize icon." \
+    "Nothing to notarize. Drop an app, a package, a zip archive or a program on the Notarize icon." \
     "$(ui_value "$STATUS_ID")"
 check "Notarize is disabled with no target" "0" "$(ui_enabled "$NOTARIZE_BTN_ID")"
 check "Stop is disabled"                    "0" "$(ui_enabled "$CANCEL_BTN_ID")"
@@ -134,7 +134,7 @@ check "no target was stored" "" "$(stored_target)"
 # title bar names the file it was opened on and would otherwise be the only
 # thing on screen, implying that file is loaded.
 check "the status line says the window is empty" \
-    "Nothing to notarize. Drop a .app or a flat .pkg on the Notarize icon." \
+    "Nothing to notarize. Drop an app, a package, a zip archive or a program on the Notarize icon." \
     "$(ui_value "$STATUS_ID")"
 check "Notarize stays disabled" "0" "$(ui_enabled "$NOTARIZE_BTN_ID")"
 

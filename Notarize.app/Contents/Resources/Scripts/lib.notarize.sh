@@ -536,18 +536,41 @@ json_array_from_lines() {
 }
 
 # --- Target kind -------------------------------------------------------------
-# Notarize accepts two kinds of target and they differ at every step that
+# Notarize accepts four kinds of target and they differ at every step that
 # touches a signature or an upload:
 #
-#   app  a .app bundle. Signed with codesign (hardened runtime, entitlements),
-#        uploaded inside a ditto zip, assessed with spctl --type execute.
-#   pkg  a flat installer package. Signed with productsign using a Developer ID
-#        *Installer* identity, uploaded as-is because the notary service accepts
-#        .pkg directly, assessed with spctl --type install.
-#
-# Stapling is the only stage that is identical for both.
+#   app   a .app bundle. Signed with codesign (hardened runtime, entitlements),
+#         uploaded inside a ditto zip, stapled, assessed with spctl --type
+#         execute.
+#   pkg   a flat installer package. Signed with productsign using a Developer
+#         ID *Installer* identity, uploaded as-is because the notary service
+#         accepts .pkg directly, stapled, assessed with spctl --type install.
+#   tool  a bare Mach-O program, outside any bundle. Signed with codesign
+#         (hardened runtime, entitlements), uploaded inside a ditto zip. It has
+#         nowhere to hold a ticket, so it is never stapled; Gatekeeper looks the
+#         ticket up online. Assessed with spctl --type install, because
+#         --type execute rejects every bare program as "not an app".
+#   zip   a zip archive of things signed elsewhere. Never signed here: its
+#         contents are checked instead, then the zip is uploaded as it is. A
+#         zip cannot hold a ticket either, so stapling staples the apps inside
+#         and rebuilds the zip around them.
 
-# Print "app", "pkg", or nothing at all. Arguments: path
+# Print "executable" for a Mach-O program, "library" for other Mach-O code (a
+# dylib, a loadable bundle), or nothing for anything else. file(1) describes
+# each slice of a universal binary, so the word is looked for anywhere in its
+# first line. Only the first: for a universal binary file(1) adds a line per
+# slice that starts with the path, even with -b, so a library in a folder named
+# "executables" would otherwise read as a program. Arguments: path
+macho_kind_of() {
+    local description
+    description="$(/usr/bin/file -b "$1" 2>/dev/null | /usr/bin/head -1)"
+    case "$description" in
+        *Mach-O*executable*) printf 'executable' ;;
+        *Mach-O*) printf 'library' ;;
+    esac
+}
+
+# Print "app", "pkg", "zip", "tool", or nothing at all. Arguments: path
 target_kind_of() {
     case "$1" in
         *.app) if [ -d "$1" ]; then printf 'app'; fi ;;
@@ -555,6 +578,17 @@ target_kind_of() {
         # notary service does not accept them; is_supported_target reports that
         # case rather than letting it fail later at upload time.
         *.pkg|*.mpkg) if [ -f "$1" ]; then printf 'pkg'; fi ;;
+        *.zip) if [ -f "$1" ]; then printf 'zip'; fi ;;
+        *)
+            # A program by its contents, not its name: command line tools
+            # usually have no extension at all.
+            if [ -f "$1" ]; then
+                local macho="$(macho_kind_of "$1")"
+                if [ "$macho" = "executable" ]; then
+                    printf 'tool'
+                fi
+            fi
+            ;;
     esac
 }
 
@@ -580,7 +614,15 @@ unsupported_target_reason() {
             fi
             ;;
     esac
-    printf '%s' "Choose an application bundle (.app) or a flat installer package (.pkg)."
+    local macho=""
+    if [ -f "$1" ]; then
+        macho="$(macho_kind_of "$1")"
+    fi
+    if [ "$macho" = "library" ]; then
+        printf '%s' "That is a library, not a program. Notarize the app, package or zip archive that ships it."
+        return 0
+    fi
+    printf '%s' "Choose an application bundle (.app), a flat installer package (.pkg), a zip archive (.zip) or a command line program."
 }
 
 # Canonicalize a file or directory path, resolving symlinks all the way down.
@@ -719,8 +761,10 @@ apply_app_settings() {
     set_value "$OUTPUT_FIELD_ID" "$(app_pref_get output_dir)"
 
     # Entitlements: the remembered file, else one found next to the app. A
-    # package has no entitlements; its row is hidden by refresh_target_ui.
-    if [ "$(target_kind_of "$target")" != "pkg" ]; then
+    # package has no entitlements and a zip is never signed; their field is
+    # disabled and cleared by set_entitlements_enabled.
+    local ent_kind="$(target_kind_of "$target")"
+    if [ "$ent_kind" = "app" ] || [ "$ent_kind" = "tool" ]; then
         local ent="$(app_pref_get entitlements)"
         if [ -z "$ent" ] || [ ! -f "$ent" ]; then
             ent="$(detect_entitlements "$target")"
@@ -752,31 +796,36 @@ save_app_settings() {
         app_pref_set entitlements "$(view_value "$ENTITLEMENTS_FIELD_ID")"
     fi
 
-    local identity_key="$(default_identity_key "$(target_kind_of "$target")")"
-    local identity="$(selected_identity)"
-    local def_identity
-    if [ -n "$identity" ]; then
-        def_identity="$(prefs_get "$identity_key")"
-        if [ -z "$def_identity" ]; then
-            prefs_set "$identity_key" "$identity"
-            def_identity="$identity"
+    # A zip is never signed, so its identity picker is disabled and says nothing
+    # worth remembering about it.
+    local kind="$(target_kind_of "$target")"
+    if [ "$kind" != "zip" ]; then
+        local identity_key="$(default_identity_key "$kind")"
+        local identity="$(selected_identity)"
+        local def_identity
+        if [ -n "$identity" ]; then
+            def_identity="$(prefs_get "$identity_key")"
+            if [ -z "$def_identity" ]; then
+                prefs_set "$identity_key" "$identity"
+                def_identity="$identity"
+            fi
+            if [ "$identity" = "$def_identity" ]; then
+                app_pref_set identity ""
+            else
+                app_pref_set identity "$identity"
+            fi
+        elif signing_declined_by_choice; then
+            # "Don't Code-sign" is remembered for this target only, never promoted to
+            # the global default. It is a statement about one artifact that re-signing
+            # would damage, not a preference about signing in general, and a target
+            # that has never been seen before should still default to signing.
+            #
+            # Only when it was chosen, though - see signing_declined_by_choice. An
+            # empty identity that was forced, or that came out of a lookup going
+            # wrong, says nothing, so nothing is written and any earlier real choice
+            # stands rather than being overwritten by it.
+            app_pref_set identity "$NO_SIGN_PREF"
         fi
-        if [ "$identity" = "$def_identity" ]; then
-            app_pref_set identity ""
-        else
-            app_pref_set identity "$identity"
-        fi
-    elif signing_declined_by_choice; then
-        # "Don't Code-sign" is remembered for this target only, never promoted to
-        # the global default. It is a statement about one artifact that re-signing
-        # would damage, not a preference about signing in general, and a target
-        # that has never been seen before should still default to signing.
-        #
-        # Only when it was chosen, though - see signing_declined_by_choice. An
-        # empty identity that was forced, or that came out of a lookup going
-        # wrong, says nothing, so nothing is written and any earlier real choice
-        # stands rather than being overwritten by it.
-        app_pref_set identity "$NO_SIGN_PREF"
     fi
 
     local profile="$(selected_profile)"
@@ -796,16 +845,21 @@ save_app_settings() {
 }
 
 # Enable or disable the entitlements field and its Browse button for a target
-# kind, clearing the field when it does not apply. Arguments: kind
+# kind, clearing the field when it does not apply. Only code that codesign signs
+# carries entitlements: an app or a bare program. A package has none, and a
+# zip is never signed here. Arguments: kind
 set_entitlements_enabled() {
-    if [ "$1" = "pkg" ]; then
-        set_value "$ENTITLEMENTS_FIELD_ID" ""
-        enable_view "$ENTITLEMENTS_FIELD_ID" 0
-        enable_view "$ENTITLEMENTS_BROWSE_ID" 0
-    else
-        enable_view "$ENTITLEMENTS_FIELD_ID" 1
-        enable_view "$ENTITLEMENTS_BROWSE_ID" 1
-    fi
+    case "$1" in
+        app|tool)
+            enable_view "$ENTITLEMENTS_FIELD_ID" 1
+            enable_view "$ENTITLEMENTS_BROWSE_ID" 1
+            ;;
+        *)
+            set_value "$ENTITLEMENTS_FIELD_ID" ""
+            enable_view "$ENTITLEMENTS_FIELD_ID" 0
+            enable_view "$ENTITLEMENTS_BROWSE_ID" 0
+            ;;
+    esac
 }
 
 # Reflect the current target in the window: path label, status, button state,
@@ -820,13 +874,21 @@ refresh_target_ui() {
         # the row's space, so hiding would leave an unexplained gap.
         set_entitlements_enabled "$kind"
         apply_app_settings
+        # A zip is never signed here, so a certificate picked for it would be a
+        # setting with no effect. Its contents are checked instead.
+        if [ "$kind" = "zip" ]; then
+            enable_view "$IDENTITY_PICKER_ID" 0
+        else
+            enable_view "$IDENTITY_PICKER_ID" 1
+        fi
         enable_view "$NOTARIZE_BTN_ID" 1
         rail_enable 1
-        if [ "$kind" = "pkg" ]; then
-            set_status "Ready: $(/usr/bin/basename "$target") (installer package)"
-        else
-            set_status "Ready: $(/usr/bin/basename "$target")"
-        fi
+        case "$kind" in
+            pkg) set_status "Ready: $(/usr/bin/basename "$target") (installer package)" ;;
+            tool) set_status "Ready: $(/usr/bin/basename "$target") (command line program)" ;;
+            zip) set_status "Ready: $(/usr/bin/basename "$target") (zip archive: its contents are checked, not signed)" ;;
+            *) set_status "Ready: $(/usr/bin/basename "$target")" ;;
+        esac
     else
         # Reachable only when the window was opened on something unsupported -
         # the Info.plist claims every document type, so anything can be dropped
@@ -846,7 +908,7 @@ refresh_target_ui() {
         enable_view "$OUTPUT_BROWSE_ID" 0
         enable_view "$NOTARIZE_BTN_ID" 0
         rail_enable 0
-        set_status "Nothing to notarize. Drop a .app or a flat .pkg on the Notarize icon."
+        set_status "Nothing to notarize. Drop an app, a package, a zip archive or a program on the Notarize icon."
     fi
 }
 
@@ -1035,21 +1097,31 @@ selected_profile() {
 # ditto stores each extended attribute (e.g. com.apple.provenance) as an
 # inline AppleDouble "._" entry next to its file, and Archive Utility
 # extracts those as literal files inside the bundle - "unsealed contents"
-# that break the code signature. Arguments: app_path, dest_zip
+# that break the code signature.
+#
+# A bare program is archived without --keepParent: for a single file ditto would
+# then store its folder as well, so the program would sit one level down in the
+# archive rather than at its top. Arguments: app_or_program_path, dest_zip
 package_app() {
     /bin/rm -f "$2"
+    if [ -f "$1" ]; then
+        /usr/bin/ditto -c -k "$1" "$2"
+        return $?
+    fi
     /usr/bin/ditto -c -k --keepParent "$1" "$2"
 }
 
 # Work out what to upload for the target and record it in upload_path.txt.
-# An app bundle has to be zipped; the notary service accepts a flat .pkg
-# directly, and zipping one would only slow the upload down. Returns 0 on
+# An app bundle or a bare program has to be zipped; the notary service accepts
+# a flat .pkg or a zip directly, and zipping one would only slow the upload
+# down. Returns 0 on
 # success, 1 if the archive could not be created. Arguments: path
 #
 # The path goes to a state file rather than stdout so a failing ditto cannot be
 # mistaken for an empty-but-successful result by a caller using $( ).
 prepare_upload() {
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
+    local kind="$(target_kind_of "$1")"
+    if [ "$kind" = "pkg" ] || [ "$kind" = "zip" ]; then
         printf '%s' "$1" > "$(state_dir)/upload_path.txt"
         return 0
     fi
@@ -1310,11 +1382,12 @@ signed_item_matches() {
 # Returns 0 when signing is needed (a reason was printed), 1 when it can be
 # skipped.
 resign_reason() {
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
-        resign_reason_pkg "$1" "$2"
-    else
-        resign_reason_app "$1" "$2" "$3"
-    fi
+    local kind="$(target_kind_of "$1")"
+    case "$kind" in
+        pkg) resign_reason_pkg "$1" "$2" ;;
+        tool) resign_reason_tool "$1" "$2" "$3" ;;
+        *) resign_reason_app "$1" "$2" "$3" ;;
+    esac
 }
 
 # Arguments: app_path, identity, entitlements_file (may be empty)
@@ -1377,23 +1450,68 @@ resign_reason_app() {
             return 0
         fi
     done < "$listing"
-    # An empty field means the entitlements already in the bundle are carried
-    # over verbatim, so by definition nothing would change.
-    if [ -n "$entitlements" ]; then
-        if [ ! -f "$entitlements" ]; then
-            printf 'the entitlements file "%s" is missing' "$entitlements"
-            return 0
-        fi
-        if ! entitlement_count "$entitlements" >/dev/null; then
-            printf 'the entitlements file "%s" is not a readable plist' "$entitlements"
-            return 0
-        fi
-        if ! entitlements_match "$app" "$entitlements"; then
-            printf 'its entitlements differ from those in "%s"' "$entitlements"
-            return 0
-        fi
+    entitlements_reason "$app" "$entitlements"
+}
+
+# Print the reason signed code still needs signing because of the entitlements
+# field, or nothing. An empty field means the entitlements already in the
+# signature are carried over verbatim, so by definition nothing would change.
+# Arguments: code_path, entitlements_file (may be empty)
+# Returns 0 when signing is needed (a reason was printed), 1 when it is not.
+entitlements_reason() {
+    local code="$1"
+    local entitlements="$2"
+    if [ -z "$entitlements" ]; then
+        return 1
+    fi
+    if [ ! -f "$entitlements" ]; then
+        printf 'the entitlements file "%s" is missing' "$entitlements"
+        return 0
+    fi
+    if ! entitlement_count "$entitlements" >/dev/null; then
+        printf 'the entitlements file "%s" is not a readable plist' "$entitlements"
+        return 0
+    fi
+    if ! entitlements_match "$code" "$entitlements"; then
+        printf 'its entitlements differ from those in "%s"' "$entitlements"
+        return 0
     fi
     return 1
+}
+
+# Arguments: program_path, identity, entitlements_file (may be empty)
+#
+# A bare program is one code item, so there is no nested code to walk: the
+# checks are the outer ones resign_reason_app makes, the hardened runtime
+# included, because this is a main executable.
+resign_reason_tool() {
+    local tool="$1"
+    local identity="$2"
+    local entitlements="$3"
+
+    "$codesign_tool" --verify --strict "$tool" >/dev/null 2>&1
+    local verify_rc=$?
+    if [ "$verify_rc" != "0" ]; then
+        printf 'the existing signature is missing or does not verify'
+        return 0
+    fi
+    signed_item_matches "$tool" "$identity" yes
+    local matches_rc=$?
+    if [ "$matches_rc" != "0" ]; then
+        local authority
+        authority="$("$codesign_tool" -dvv "$tool" 2>&1 | /usr/bin/sed -n 's/^Authority=//p' | /usr/bin/head -1)"
+        if [ -z "$authority" ]; then
+            printf 'it carries no Developer ID signature'
+        elif [ -n "$identity" ] && [ "$authority" != "$identity" ]; then
+            printf 'it is signed by "%s" rather than the selected "%s"' "$authority" "$identity"
+        elif [ -z "$identity" ]; then
+            printf 'it is signed by "%s", which is not a Developer ID Application certificate, or lacks the hardened runtime or a secure timestamp' "$authority"
+        else
+            printf 'it is not signed with the hardened runtime, or carries no secure timestamp'
+        fi
+        return 0
+    fi
+    entitlements_reason "$tool" "$entitlements"
 }
 
 # Arguments: pkg_path, identity
@@ -1430,33 +1548,31 @@ resign_reason_pkg() {
 # identity, entitlements_file (ignored for a package).
 # Returns 0 on success, 1 on failure.
 sign_target() {
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
-        sign_package "$1" "$2"
-    else
-        sign_app "$1" "$2" "$3"
-    fi
+    local kind="$(target_kind_of "$1")"
+    case "$kind" in
+        pkg) sign_package "$1" "$2" ;;
+        tool) sign_tool "$1" "$2" "$3" ;;
+        *) sign_app "$1" "$2" "$3" ;;
+    esac
 }
 
-# Sign the target app for release by delegating to the bundled
-# codesign_applet.sh (copied from OMC Distribution/Scripts): it signs nested
-# executables in Contents/Helpers|Library|Support, each framework's Support
-# tools, the frameworks, and the bundle itself, then verifies. It is invoked
-# with --brief, so its output is a compact summary by design (no per-file
-# signing chatter, banners, or dividers); that output is captured to
-# state_dir/sign.log and mirrored verbatim into the UI log.
+# Decide the entitlements a signing run applies to an app or a bare program,
+# log the decision, and write the file to use (or nothing, for none) to
+# state_dir/sign_entitlements.txt. A state file rather than stdout, so the log
+# lines and a failure cannot be mistaken for the answer by a caller using $( ).
 #
-# The entitlements field in the window decides what gets applied, and the signer
-# is called with --no-entitlements-search so nothing the developer cannot see on
-# screen can creep in. When the field is empty the entitlements already in the
-# bundle are carried over: signing is a replacement, not an amendment, so a
-# sandboxed app re-signed with none would come out unsandboxed carrying a
-# perfectly valid signature that the notary service would happily accept.
-# Arguments: app_path, identity, entitlements_file (may be empty).
-# Returns 0 on success, 1 on failure.
-sign_app() {
-    local app="$1"
-    local identity="$2"
-    local entitlements="$3"
+# The entitlements field in the window decides what gets applied. When it is
+# empty the entitlements already in the signature are carried over: signing is
+# a replacement, not an amendment, so a sandboxed app re-signed with none would
+# come out unsandboxed carrying a perfectly valid signature that the notary
+# service would happily accept.
+# Arguments: code_path, entitlements_file (may be empty)
+# Returns 0 with the decision written, 1 when the given file cannot be used.
+resolve_sign_entitlements() {
+    local code="$1"
+    local entitlements="$2"
+    local chosen="$(state_dir)/sign_entitlements.txt"
+    /bin/rm -f "$chosen"
 
     if [ -n "$entitlements" ]; then
         if [ ! -f "$entitlements" ]; then
@@ -1471,7 +1587,7 @@ sign_app() {
     else
         local inherited="$(state_dir)/inherited.entitlements"
         local inherited_ok="no"
-        if extract_entitlements "$app" "$inherited"; then
+        if extract_entitlements "$code" "$inherited"; then
             inherited_ok="yes"
             # The debugger entitlement is not carried over: it is what Xcode
             # adds to a plain build, never something a release needs, and the
@@ -1503,6 +1619,39 @@ sign_app() {
             append_log "Entitlements: none set in the window, and the existing signature carries none."
         fi
     fi
+    printf '%s' "$entitlements" > "$chosen"
+    return 0
+}
+
+# Print the entitlements file resolve_sign_entitlements chose (empty for none).
+sign_entitlements_file() {
+    /bin/cat "$(state_dir)/sign_entitlements.txt" 2>/dev/null
+}
+
+# Sign the target app for release by delegating to the bundled
+# codesign_applet.sh (copied from OMC Distribution/Scripts): it signs nested
+# executables in Contents/Helpers|Library|Support, each framework's Support
+# tools, the frameworks, and the bundle itself, then verifies. It is invoked
+# with --brief, so its output is a compact summary by design (no per-file
+# signing chatter, banners, or dividers); that output is captured to
+# state_dir/sign.log and mirrored verbatim into the UI log.
+#
+# The entitlements field in the window decides what gets applied, and the signer
+# is called with --no-entitlements-search so nothing the developer cannot see on
+# screen can creep in; resolve_sign_entitlements decides what that is.
+# Arguments: app_path, identity, entitlements_file (may be empty).
+# Returns 0 on success, 1 on failure.
+sign_app() {
+    local app="$1"
+    local identity="$2"
+    local entitlements="$3"
+
+    resolve_sign_entitlements "$app" "$entitlements"
+    local resolve_rc=$?
+    if [ "$resolve_rc" != "0" ]; then
+        return 1
+    fi
+    entitlements="$(sign_entitlements_file)"
 
     local signlog="$(state_dir)/sign.log"
     append_log "Signing $(/usr/bin/basename "$app") (log: sign.log)..."
@@ -1518,6 +1667,61 @@ sign_app() {
 
     if [ "$rc" != "0" ]; then
         append_log "ERROR: signing failed (rc=$rc)."
+        return 1
+    fi
+    append_log "Signed for release."
+    return 0
+}
+
+# Sign a bare program for release with codesign itself: the bundled signer
+# walks bundles and refuses anything else, and a program outside a bundle is a
+# single code item with nothing nested to walk. The hardened runtime and a
+# secure timestamp are what the notary service requires of a program.
+#
+# The signing identifier is carried over from the existing signature, as the
+# bundled signer does for nested code, so a program's designated requirement
+# survives re-signing. Not from a linker signature, though: the linker makes
+# one up from the file name and a hash, and codesign's own default (the file
+# name) is the better name.
+# Arguments: program_path, identity, entitlements_file (may be empty).
+# Returns 0 on success, 1 on failure.
+sign_tool() {
+    local tool="$1"
+    local identity="$2"
+    local entitlements="$3"
+
+    resolve_sign_entitlements "$tool" "$entitlements"
+    local resolve_rc=$?
+    if [ "$resolve_rc" != "0" ]; then
+        return 1
+    fi
+    entitlements="$(sign_entitlements_file)"
+
+    local details="$("$codesign_tool" -dv "$tool" 2>&1)"
+    local identifier=""
+    case "$details" in
+        *"linker-signed"*|*"not signed at all"*) ;;
+        *) identifier="$(printf '%s\n' "$details" | /usr/bin/sed -n 's/^Identifier=//p' | /usr/bin/head -1)" ;;
+    esac
+
+    append_log "Signing $(/usr/bin/basename "$tool") with $identity..."
+    # ${var:+...} adds each option, as separate words, only when it has a value.
+    local out
+    out="$("$codesign_tool" --force --options runtime --timestamp \
+        ${entitlements:+--entitlements "$entitlements"} \
+        ${identifier:+"--identifier=$identifier"} \
+        --sign "$identity" "$tool" 2>&1)"
+    local rc=$?
+    if [ -n "$out" ]; then
+        append_log "$out"
+    fi
+    if [ "$rc" != "0" ]; then
+        append_log "ERROR: codesign failed (rc=$rc)."
+        return 1
+    fi
+    run_codesign_verify "$tool"
+    local verify_rc=$?
+    if [ "$verify_rc" != "0" ]; then
         return 1
     fi
     append_log "Signed for release."
@@ -1581,6 +1785,29 @@ run_signature_verify() {
     fi
 }
 
+# Print every code item in an app bundle or a bare program, one path per line,
+# with the bundled signer's own discovery for a bundle. A bare program is a
+# single item, itself. Returns the signer's status. Arguments: path
+list_code_items() {
+    if [ -f "$1" ]; then
+        printf '%s\n' "$1"
+        return 0
+    fi
+    "$codesign_applet" --list-code "$1" 2>/dev/null
+}
+
+# Print an item's path relative to the bundle it was found in, or, for the
+# bundle or program itself, its name. Arguments: container_path, item_path
+code_item_label() {
+    if [ "$2" = "$1" ]; then
+        /usr/bin/basename "$1"
+        return 0
+    fi
+    # Parameter expansion, not sed: a path containing the delimiter or a regex
+    # metacharacter would otherwise either error out or fail to strip.
+    printf '%s' "${2#"$1"/}"
+}
+
 # The one line list_uncertified_nested_items emits that is not an item: the
 # enumeration itself failed, so nothing can be concluded about the bundle.
 # Callers match on it to say so rather than blaming the contents.
@@ -1596,7 +1823,7 @@ list_uncertified_nested_items() {
     local app="$1"
     local listing="$(state_dir)/preflight-listing.txt"
     /bin/rm -f "$listing"
-    "$codesign_applet" --list-code "$app" > "$listing" 2>/dev/null
+    list_code_items "$app" > "$listing"
     local rc=$?
     # Every app bundle holds at least its own main executable, so an empty
     # listing means the enumeration failed. Reporting that beats reporting
@@ -1613,7 +1840,7 @@ list_uncertified_nested_items() {
         info="$("$codesign_tool" -dvv "$item" 2>&1)"
         case "$info" in
             *"code object is not signed at all"*)
-                printf '  %s - not signed\n' "${item#"$app"/}"
+                printf '  %s - not signed\n' "$(code_item_label "$app" "$item")"
                 continue
                 ;;
         esac
@@ -1622,9 +1849,9 @@ list_uncertified_nested_items() {
             continue
         fi
         if printf '%s\n' "$info" | /usr/bin/grep -q '^Signature=adhoc'; then
-            printf '  %s - ad-hoc signature, no certificate\n' "${item#"$app"/}"
+            printf '  %s - ad-hoc signature, no certificate\n' "$(code_item_label "$app" "$item")"
         else
-            printf '  %s - no signing authority\n' "${item#"$app"/}"
+            printf '  %s - no signing authority\n' "$(code_item_label "$app" "$item")"
         fi
     done < "$listing"
 }
@@ -1643,10 +1870,13 @@ list_uncertified_nested_items() {
 # through the notary service. Arguments: path
 # Returns 0 when every nested item is properly signed, 1 otherwise.
 preflight_nested_code() {
-    # A flat package has no nested code to walk; pkgutil already covers it.
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
-        return 0
-    fi
+    # A flat package has no nested code to walk; pkgutil already covers it. A
+    # bare program is one item, whose signature resign_reason has already
+    # judged. A zip is checked as a whole by check_zip_contents.
+    local kind="$(target_kind_of "$1")"
+    case "$kind" in
+        pkg|tool|zip) return 0 ;;
+    esac
     local offenders="$(list_uncertified_nested_items "$1")"
     if [ -z "$offenders" ]; then
         append_log "Preflight: all nested code carries a certificate chain."
@@ -1677,7 +1907,7 @@ list_debug_entitled_items() {
     local app="$1"
     local listing="$(state_dir)/preflight-debug-listing.txt"
     /bin/rm -f "$listing"
-    "$codesign_applet" --list-code "$app" > "$listing" 2>/dev/null
+    list_code_items "$app" > "$listing"
     local rc=$?
     if [ "$rc" != "0" ] || [ ! -s "$listing" ]; then
         printf '%s\n' "$nested_enum_failed"
@@ -1693,7 +1923,7 @@ list_debug_entitled_items() {
         if [ "$asked" = "0" ]; then
             continue
         fi
-        printf '  %s\n' "${item#"$app"/}"
+        printf '  %s\n' "$(code_item_label "$app" "$item")"
     done < "$listing"
 }
 
@@ -1703,9 +1933,11 @@ list_debug_entitled_items() {
 # "Invalid". Arguments: path
 # Returns 0 when no code asks for it, 1 otherwise.
 preflight_debug_entitlement() {
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
-        return 0
-    fi
+    # A zip is checked as a whole by check_zip_contents, which asks this too.
+    local kind="$(target_kind_of "$1")"
+    case "$kind" in
+        pkg|zip) return 0 ;;
+    esac
     local offenders="$(list_debug_entitled_items "$1")"
     if [ -z "$offenders" ]; then
         append_log "Preflight: no code asks for the debugger entitlement (get-task-allow)."
@@ -1728,7 +1960,12 @@ preflight_debug_entitlement() {
 explain_spctl_rejection() {
     case "$2" in
         *"Unnotarized Developer ID"*)
-            append_log "Reason: the signature is a valid Developer ID but this exact build has no notarization ticket. Re-signing after notarizing invalidates the ticket - notarize and staple this copy."
+            local unnotarized_kind="$(target_kind_of "$1")"
+            if [ "$unnotarized_kind" = "tool" ]; then
+                append_log "Reason: the signature is a valid Developer ID but this exact build has no notarization ticket. Re-signing after notarizing invalidates the ticket - notarize this copy."
+            else
+                append_log "Reason: the signature is a valid Developer ID but this exact build has no notarization ticket. Re-signing after notarizing invalidates the ticket - notarize and staple this copy."
+            fi
             return 0
             ;;
         *"no usable signature"*)
@@ -1759,16 +1996,21 @@ explain_spctl_rejection() {
 # Gatekeeper assessment; append the result to the log and return spctl's
 # exit code. An installer package is assessed against the install policy, an
 # app against the execute policy - passing the wrong one reports a failure that
-# says nothing about the artifact. Arguments: path
+# says nothing about the artifact. A bare program is assessed
+# against the install policy too: the execute policy answers "the code is valid
+# but does not seem to be an app" for every program outside a bundle, while the
+# install policy reports "Notarized Developer ID" once it is notarized (checked
+# on macOS 27 with a notarized bare program and the online ticket). Arguments:
+# path
 run_spctl() {
-    # Set in one branch or the other; "out" is declared apart from its
-    # assignment so the next line reads spctl's exit status, not local's.
-    local assessment_type out
-    if [ "$(target_kind_of "$1")" = "pkg" ]; then
-        assessment_type="install"
-    else
-        assessment_type="execute"
-    fi
+    # "out" is declared apart from its assignment so the next line reads
+    # spctl's exit status, not local's.
+    local out
+    local kind="$(target_kind_of "$1")"
+    local assessment_type="execute"
+    case "$kind" in
+        pkg|tool) assessment_type="install" ;;
+    esac
     append_log "Gatekeeper assessment (--type $assessment_type):"
     out="$("$spctl_tool" --assess --type "$assessment_type" --verbose=4 "$1" 2>&1)"
     local rc=$?
@@ -1931,4 +2173,362 @@ staple_app() {
     fi
     append_log "Stapled."
     return 0
+}
+
+# --- Zip archives -------------------------------------------------------------
+# A zip is never signed here: its contents were signed before it was made, and
+# signing inside it would mean shipping an archive this window rebuilt rather
+# than the one that was built and tested. So a zip is checked, uploaded as it
+# is, and - once accepted - its apps are stapled and the zip is rebuilt around
+# them, which is the one change made to it.
+
+# The folder a zip is unpacked into, in this window's state directory.
+zip_contents_dir() {
+    printf '%s/zip-contents' "$(state_dir)"
+}
+
+# Unpack a zip into zip_contents_dir, replacing anything there. ditto reads the
+# __MACOSX folder a Finder or ditto --sequesterRsrc archive keeps extended
+# attributes in, and puts them back on the files instead of unpacking it.
+# Arguments: zip_path, folder (default zip_contents_dir). Returns 0 on success,
+# 1 on failure.
+unpack_zip() {
+    local dir="${2:-$(zip_contents_dir)}"
+    /bin/rm -rf "$dir"
+    /bin/mkdir -p "$dir"
+    local out
+    out="$(/usr/bin/ditto -x -k "$1" "$dir" 2>&1)"
+    local rc=$?
+    if [ "$rc" != "0" ]; then
+        append_log "ERROR: could not unpack $(/usr/bin/basename "$1") (rc=$rc): $out"
+        return 1
+    fi
+    return 0
+}
+
+# Print every app bundle in an unpacked zip that is not inside another app, one
+# per line. An app nested inside another is part of that app's signature and is
+# checked with it. Arguments: folder
+zip_apps() {
+    /usr/bin/find "$1" -type d -name '*.app' -print -prune | /usr/bin/sort
+}
+
+# Print every file in an unpacked zip that is outside all its apps, one per
+# line. Arguments: folder
+zip_loose_files() {
+    /usr/bin/find "$1" -type d -name '*.app' -prune -o -type f -print | /usr/bin/sort
+}
+
+# Print the first Authority line of a code item's signature (empty if none).
+# Arguments: path
+signing_authority() {
+    "$codesign_tool" -dvv "$1" 2>&1 | /usr/bin/sed -n 's/^Authority=//p' | /usr/bin/head -1
+}
+
+# Print, one per line, every entry of a zip that Archive Utility would unpack as
+# a stray "._" file inside an app bundle. An archive made without
+# --sequesterRsrc stores each extended attribute as an AppleDouble "._" entry
+# beside its file, and Archive Utility, the unarchiver a double-click runs,
+# writes those out as files - inside the bundle, where they break its signature
+# on every Mac the zip reaches. ditto, which this window unpacks with, folds them
+# back into attributes, so a check of the unpacked contents never sees them; the
+# archive's own entry list is where they show. Arguments: zip_path
+# Returns 1 when the entry list could not be read.
+zip_inline_appledouble_entries() {
+    local entries
+    entries="$(/usr/bin/zipinfo -1 "$1" 2>/dev/null)"
+    local rc=$?
+    if [ "$rc" != "0" ]; then
+        return 1
+    fi
+    printf '%s\n' "$entries" | /usr/bin/grep -v '^__MACOSX/' | /usr/bin/grep '\.app/' | /usr/bin/grep '/\._[^/]*$'
+    return 0
+}
+
+# Check that everything in a zip would be accepted by the notary service and by
+# Gatekeeper, without signing anything: every app by the same rules a signed app
+# is held to (a Developer ID certificate, the hardened runtime, a secure
+# timestamp, every nested item signed, no debugger entitlement), every program
+# outside an app the same way, and every library outside an app for a Developer
+# ID signature. Logs one line per item. Arguments: zip_path
+# Returns 0 when everything passes, 1 otherwise.
+check_zip_contents() {
+    local zip="$1"
+    local dir="$(zip_contents_dir)"
+    local failures=0
+    local items=0
+    local authorities="$(state_dir)/zip-authorities.txt"
+    : > "$authorities"
+    # Set in the loops below.
+    local app file macho why debug label authority
+
+    append_log "Checking the contents of $(/usr/bin/basename "$zip")..."
+
+    local stray
+    stray="$(zip_inline_appledouble_entries "$zip")"
+    local stray_rc=$?
+    if [ "$stray_rc" != "0" ]; then
+        append_log "ERROR: $(/usr/bin/basename "$zip") is not a readable zip archive."
+        return 1
+    fi
+    if [ -n "$stray" ]; then
+        append_log "FAILED: the archive stores extended attributes as \"._\" entries inside app bundles:"
+        append_log "$stray"
+        append_log "Archive Utility unpacks those as files inside the app, which breaks its signature. Make the zip with: ditto -c -k --sequesterRsrc --keepParent <folder> <zip>"
+        failures=$((failures + 1))
+    fi
+
+    unpack_zip "$zip"
+    local unpack_rc=$?
+    if [ "$unpack_rc" != "0" ]; then
+        return 1
+    fi
+
+    local apps="$(state_dir)/zip-apps.txt"
+    zip_apps "$dir" > "$apps"
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        items=$((items + 1))
+        label="${app#"$dir"/}"
+        why="$(resign_reason_app "$app" "" "")"
+        if [ -z "$why" ]; then
+            debug="$(list_debug_entitled_items "$app")"
+            if [ "$debug" = "$nested_enum_failed" ]; then
+                why="its contents could not be enumerated"
+            elif [ -n "$debug" ]; then
+                why="code in it asks for the debugger entitlement (get-task-allow): $(printf '%s' "$debug" | /usr/bin/sed 's/^ *//' | /usr/bin/tr '\n' ' ')"
+            fi
+        fi
+        if [ -n "$why" ]; then
+            append_log "  FAILED  $label: $why"
+            failures=$((failures + 1))
+        else
+            append_log "  ok      $label"
+            signing_authority "$app" >> "$authorities"
+        fi
+    done < "$apps"
+
+    local loose="$(state_dir)/zip-loose.txt"
+    zip_loose_files "$dir" > "$loose"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        macho="$(macho_kind_of "$file")"
+        [ -n "$macho" ] || continue
+        items=$((items + 1))
+        label="${file#"$dir"/}"
+        why=""
+        if [ "$macho" = "executable" ]; then
+            why="$(resign_reason_tool "$file" "" "")"
+            if [ -z "$why" ]; then
+                debug="$(list_debug_entitled_items "$file")"
+                if [ -n "$debug" ]; then
+                    why="it asks for the debugger entitlement (get-task-allow)"
+                fi
+            fi
+        else
+            # A library is mapped into someone else's process, so the hardened
+            # runtime means nothing on it; see signed_item_matches.
+            "$codesign_tool" --verify --strict "$file" >/dev/null 2>&1
+            local lib_verify_rc=$?
+            signed_item_matches "$file" "" no
+            local lib_matches_rc=$?
+            if [ "$lib_verify_rc" != "0" ] || [ "$lib_matches_rc" != "0" ]; then
+                why="it is not signed with a Developer ID Application certificate and a secure timestamp"
+            fi
+        fi
+        if [ -n "$why" ]; then
+            append_log "  FAILED  $label: $why"
+            failures=$((failures + 1))
+        else
+            append_log "  ok      $label"
+            signing_authority "$file" >> "$authorities"
+        fi
+    done < "$loose"
+
+    if [ "$items" = "0" ]; then
+        append_log "FAILED: the zip holds no code (no app, program or library), so there is nothing for the notary service to notarize."
+        return 1
+    fi
+    local signers="$(/usr/bin/sort -u "$authorities" | /usr/bin/sed '/^$/d')"
+    if [ -n "$signers" ]; then
+        append_log "Signed by:"
+        append_log "$(printf '%s\n' "$signers" | /usr/bin/sed 's/^/  /')"
+    fi
+    if [ "$failures" != "0" ]; then
+        append_log "$failures problem(s) found. Sign the contents and make the zip again; Notarize does not sign inside a zip."
+        return 1
+    fi
+    append_log "All $items item(s) in the zip are signed for distribution."
+    return 0
+}
+
+# Succeed (0) when the first zip holds every entry the second one does, leaving
+# out extended-attribute entries ("__MACOSX/..." and "._" files), which ditto
+# stores its own way. Logs the missing entries. Fails (1) when either entry list
+# cannot be read. Arguments: new_zip, old_zip
+zip_covers_entries() {
+    local old_list="$(state_dir)/zip-entries-old.txt"
+    local new_list="$(state_dir)/zip-entries-new.txt"
+    local entries
+    entries="$(/usr/bin/zipinfo -1 "$2" 2>/dev/null)"
+    local old_rc=$?
+    printf '%s\n' "$entries" | /usr/bin/grep -Ev '^__MACOSX/|(^|/)\._[^/]*$' | LC_ALL=C /usr/bin/sort -u > "$old_list"
+    entries="$(/usr/bin/zipinfo -1 "$1" 2>/dev/null)"
+    local new_rc=$?
+    printf '%s\n' "$entries" | /usr/bin/grep -Ev '^__MACOSX/|(^|/)\._[^/]*$' | LC_ALL=C /usr/bin/sort -u > "$new_list"
+    if [ "$old_rc" != "0" ] || [ "$new_rc" != "0" ]; then
+        return 1
+    fi
+    local missing="$(LC_ALL=C /usr/bin/comm -23 "$old_list" "$new_list")"
+    if [ -n "$missing" ]; then
+        append_log "Missing from the rebuilt zip ($(printf '%s\n' "$missing" | /usr/bin/wc -l | /usr/bin/tr -d ' ') entries; the first few):"
+        append_log "$(printf '%s\n' "$missing" | /usr/bin/head -20)"
+        return 1
+    fi
+    return 0
+}
+
+# Staple the notarization ticket to every app in an accepted zip and rebuild the
+# zip around them, in place. A zip cannot hold a ticket itself, but the apps in
+# it can, and an app with its ticket stapled opens offline the first time.
+# Bare programs cannot hold one; Gatekeeper looks theirs up online.
+#
+# The rebuilt archive is written beside the zip and renamed over it, so an
+# interrupted run leaves the old zip or the new one, never a partial file, and a
+# failure to staple any app leaves the zip as it was.
+# Arguments: zip_path
+# Returns 0 when stapled and rebuilt, 1 on failure, 2 when the zip holds no app
+# (nothing to staple; the zip is left as it is).
+staple_zip() {
+    # The resolved path: renaming the rebuilt zip over a symlink would replace
+    # the link with a file and leave the real zip unstapled.
+    local zip="$(canonical_path "$1")"
+    if [ -z "$zip" ]; then
+        append_log "ERROR: could not resolve $1."
+        return 1
+    fi
+    # A folder and list of its own, not zip_contents_dir: Validate Result and
+    # Inspect Signature stay clickable while this runs, unpack the zip there
+    # afresh, and a rebuild that read a half-unpacked folder would replace the
+    # zip with a partial one.
+    local dir="$(state_dir)/zip-staple"
+    # Set in the loop below.
+    local app out rc
+
+    unpack_zip "$zip" "$dir"
+    local unpack_rc=$?
+    if [ "$unpack_rc" != "0" ]; then
+        return 1
+    fi
+    local apps="$(state_dir)/zip-staple-apps.txt"
+    zip_apps "$dir" > "$apps"
+    if [ ! -s "$apps" ]; then
+        append_log "Nothing to staple: the zip holds no app. Programs outside an app cannot carry a ticket; Gatekeeper looks theirs up online. The zip is left as it is."
+        return 2
+    fi
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        append_log "Stapling ${app#"$dir"/}..."
+        out="$("$xcrun_tool" stapler staple "$app" 2>&1)"
+        rc=$?
+        append_log "$out"
+        if [ "$rc" != "0" ]; then
+            append_log "ERROR: stapling ${app#"$dir"/} failed (rc=$rc). The zip is left as it was."
+            return 1
+        fi
+    done < "$apps"
+
+    local zip_dir="$(/usr/bin/dirname "$zip")"
+    local zip_name="$(/usr/bin/basename "$zip")"
+    local rebuilt="$zip_dir/.$zip_name.notarize-stapling"
+    /bin/rm -f "$rebuilt"
+    # No --keepParent: the folder's contents become the archive's top level, so
+    # the rebuilt zip has the same entries at its root as the one unpacked.
+    # --sequesterRsrc keeps extended attributes in __MACOSX, where Archive
+    # Utility reads them, instead of as "._" files beside each file.
+    out="$(/usr/bin/ditto -c -k --sequesterRsrc "$dir" "$rebuilt" 2>&1)"
+    rc=$?
+    if [ "$rc" != "0" ] || [ ! -f "$rebuilt" ]; then
+        /bin/rm -f "$rebuilt"
+        append_log "ERROR: could not rebuild the zip with the stapled apps (rc=$rc): $out"
+        append_log "The zip is left as it was."
+        return 1
+    fi
+    zip_covers_entries "$rebuilt" "$zip"
+    rc=$?
+    if [ "$rc" != "0" ]; then
+        /bin/rm -f "$rebuilt"
+        append_log "ERROR: the rebuilt zip does not hold everything the original does. The zip is left as it was."
+        return 1
+    fi
+    /bin/mv -f "$rebuilt" "$zip"
+    rc=$?
+    if [ "$rc" != "0" ]; then
+        /bin/rm -f "$rebuilt"
+        append_log "ERROR: could not replace $zip_name with the rebuilt zip."
+        return 1
+    fi
+    append_log "Rebuilt $zip_name with the stapled apps. Its contents are unchanged apart from the tickets, but the file is new: take any checksum you publish for it now."
+    if [ -f "$zip.sha256" ]; then
+        append_log "WARNING: $zip_name.sha256 beside it describes the zip before stapling and no longer matches."
+    fi
+    return 0
+}
+
+# Validate what a zip will put on a user's Mac: unpack it as it is now and
+# assess every app (its stapled ticket, then Gatekeeper's execute policy) and
+# every program outside an app (Gatekeeper's install policy, which looks the
+# ticket up online). Arguments: zip_path
+# Returns 0 when everything is accepted, 1 otherwise.
+validate_zip() {
+    local zip="$1"
+    local dir="$(zip_contents_dir)"
+    local failures=0
+    local assessed=0
+    # Set in the loops below.
+    local app file macho out rc
+
+    unpack_zip "$zip"
+    local unpack_rc=$?
+    if [ "$unpack_rc" != "0" ]; then
+        return 1
+    fi
+    local apps="$(state_dir)/zip-apps.txt"
+    zip_apps "$dir" > "$apps"
+    while IFS= read -r app; do
+        [ -n "$app" ] || continue
+        append_log "--- ${app#"$dir"/}"
+        assessed=$((assessed + 1))
+        out="$("$xcrun_tool" stapler validate "$app" 2>&1)"
+        rc=$?
+        append_log "$out"
+        if [ "$rc" != "0" ]; then
+            failures=$((failures + 1))
+        fi
+        run_spctl "$app"
+        rc=$?
+        if [ "$rc" != "0" ]; then
+            failures=$((failures + 1))
+        fi
+    done < "$apps"
+    local loose="$(state_dir)/zip-loose.txt"
+    zip_loose_files "$dir" > "$loose"
+    while IFS= read -r file; do
+        [ -n "$file" ] || continue
+        macho="$(macho_kind_of "$file")"
+        [ "$macho" = "executable" ] || continue
+        append_log "--- ${file#"$dir"/} (a program outside an app: no ticket to staple)"
+        assessed=$((assessed + 1))
+        run_spctl "$file"
+        rc=$?
+        if [ "$rc" != "0" ]; then
+            failures=$((failures + 1))
+        fi
+    done < "$loose"
+    if [ "$assessed" = "0" ]; then
+        # Gatekeeper assesses apps and programs, not libraries or documents: a
+        # zip of libraries is judged with the app that loads them.
+        append_log "Nothing in the zip for Gatekeeper to assess: it holds no app and no program."
+    fi
+    [ "$failures" = "0" ]
 }

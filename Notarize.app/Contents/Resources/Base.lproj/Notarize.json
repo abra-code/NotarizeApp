@@ -422,7 +422,7 @@
                                                         "type": "Text",
                                                         "id": 60,
                                                         "properties": {
-                                                            "text": "Nothing to notarize. Drop a .app or a flat .pkg on the Notarize icon.",
+                                                            "text": "Nothing to notarize. Drop an app, a package, a zip archive or a program on the Notarize icon.",
                                                             "font": "footnote",
                                                             "foregroundStyle": "secondary",
                                                             "frame": {

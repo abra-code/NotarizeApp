@@ -1,7 +1,7 @@
 # Notarize
 ![Notarize Icon](Icon/Notarize-macOS-256x256@1x.png)
 
-A native macOS GUI for Apple's notarization workflow. Drop an app or an installer package on Notarize and it runs the full pipeline - sign, submit to Apple's notary service, wait for the result, staple the ticket, and assess the result - or run any single step on its own. Notary credentials are set up once through a guided wizard and reused across every target.
+A native macOS GUI for Apple's notarization workflow. Drop an app, an installer package, a command line program or a zip archive on Notarize and it runs the full pipeline - sign, submit to Apple's notary service, wait for the result, staple the ticket, and assess the result - or run any single step on its own. Notary credentials are set up once through a guided wizard and reused across every target.
 
 **Requires macOS 14.6 (Sonoma) or later.**
 
@@ -9,18 +9,22 @@ A native macOS GUI for Apple's notarization workflow. Drop an app or an installe
 
 ## Overview
 
-Notarize wraps the Apple toolchain (`codesign`, `productsign`, `xcrun notarytool`, `stapler`) in a single document window: drop a `.app` bundle or a `.pkg` installer package on the Notarize icon (or open one from the Open panel), pick a credential profile, and click **Notarize**. Each target gets its own window, bound to that target for as long as the window is open - opening a second target opens a second window rather than repurposing the first. A secondary sheet handles credential setup.
+Notarize wraps the Apple toolchain (`codesign`, `productsign`, `xcrun notarytool`, `stapler`) in a single document window: drop a `.app` bundle, a `.pkg` installer package, a bare command line program or a `.zip` archive on the Notarize icon (or open one from the Open panel), pick a credential profile, and click **Notarize**. Each target gets its own window, bound to that target for as long as the window is open - opening a second target opens a second window rather than repurposing the first. A secondary sheet handles credential setup.
 
-The two kinds of target take the same route through the window but differ at every step that touches a signature or an upload, and Notarize picks the right one for you:
+The four kinds of target take the same route through the window but differ at every step that touches a signature or an upload, and Notarize picks the right one for you:
 
-| | Application bundle | Installer package |
-|---|---|---|
-| File | `.app` | flat `.pkg` |
-| Certificate | Developer ID Application | Developer ID **Installer** |
-| Signed with | `codesign`, hardened runtime, entitlements | `productsign` |
-| Uploaded as | a `ditto` zip | the package itself |
-| Gatekeeper check | `spctl --type execute` | `spctl --type install` |
-| Stapled with | `stapler staple` | `stapler staple` |
+| | Application bundle | Installer package | Command line program | Zip archive |
+|---|---|---|---|---|
+| File | `.app` | flat `.pkg` | a Mach-O program outside any bundle | `.zip` |
+| Certificate | Developer ID Application | Developer ID **Installer** | Developer ID Application | none: never signed here |
+| Signed with | `codesign`, hardened runtime, entitlements | `productsign` | `codesign`, hardened runtime, entitlements | its contents are checked instead |
+| Uploaded as | a `ditto` zip | the package itself | a `ditto` zip | the zip itself |
+| Gatekeeper check | `spctl --type execute` | `spctl --type install` | `spctl --type install` | each app and program inside |
+| Stapled with | `stapler staple` | `stapler staple` | not possible | each app inside, then the zip is rebuilt |
+
+A command line program has nowhere to hold a ticket, so it is never stapled: Gatekeeper looks its ticket up online the first time it is opened. It is assessed with the install policy, because the execute policy answers "the code is valid but does not seem to be an app" for every program outside a bundle, notarized or not.
+
+A zip archive is for things signed elsewhere, such as a release folder holding several apps and programs. Notarize never signs inside it: signing would mean shipping an archive this window rebuilt instead of the one that was built and tested. Before uploading, it unpacks the zip and checks everything in it - every app by the same rules as a dropped app (Developer ID, hardened runtime, secure timestamp, nested code, no debugger entitlement), every program the same way, every library for a Developer ID signature - and also refuses a zip that stores extended attributes as `._` entries inside an app, which Archive Utility unpacks as stray files that break the app's signature. Anything wrong is named in the log and nothing is uploaded. Once Apple accepts the zip, the apps in it are stapled and the zip is rebuilt around them in place, with the same entries; the file is new, so take any checksum you publish for it after notarizing.
 
 Old bundle-style packages (a `.pkg` that is a folder) are rejected with an explanation: the notary service only accepts flat packages, which is what `productbuild` produces. A flat `.mpkg` is accepted too, but only by dropping it on the Notarize icon - the Open panel filters on the flat-package type, which `.mpkg` does not claim.
 
@@ -36,7 +40,7 @@ Old bundle-style packages (a `.pkg` that is a folder) are rejected with an expla
 | Apple Developer ID Installer certificate | In your keychain, for signing installer packages. Only needed if you notarize `.pkg` files and want Notarize to sign them; a package already signed elsewhere can be notarized without one. |
 | App Store Connect credentials | An Apple ID with an app-specific password (and team ID), or an App Store Connect API key. Stored once as a notary keychain profile (see below). |
 
-Notarize bundles no binaries of its own; it drives the system tools (`codesign`, `productsign`, `pkgutil`, `ditto`, `spctl`, `security`, `xar`) and the Xcode notary tools.
+Notarize bundles no binaries of its own; it drives the system tools (`codesign`, `productsign`, `pkgutil`, `ditto`, `spctl`, `security`, `xar`, `zipinfo`, `file`) and the Xcode notary tools.
 
 ---
 
@@ -47,11 +51,11 @@ Notarize bundles no binaries of its own; it drives the system tools (`codesign`,
 The **Notarize** button runs the full pipeline on the loaded target:
 
 1. **Copy** to the output folder, when one is set, so release signing never happens on your development copy.
-2. **Sign** it: an app (with its nested frameworks and helper tools) with `codesign` and the hardened runtime, using the selected identity and optional entitlements; a package with `productsign` and a Developer ID Installer identity. Skipped when the existing signature already matches every setting in the window - see below.
-3. **Prepare the upload**: an app is zipped with `ditto`; a package is uploaded as it is.
+2. **Sign** it: an app (with its nested frameworks and helper tools) or a command line program with `codesign` and the hardened runtime, using the selected identity and optional entitlements; a package with `productsign` and a Developer ID Installer identity. Skipped when the existing signature already matches every setting in the window - see below. For a zip this step checks the contents instead.
+3. **Prepare the upload**: an app or a program is zipped with `ditto`; a package or a zip is uploaded as it is.
 4. **Submit** to Apple with `notarytool submit --wait` and wait for the verdict.
 5. **Log** the notary results on failure (fetched with `notarytool log`).
-6. **Staple** the ticket with `stapler` once accepted.
+6. **Staple** the ticket with `stapler` once accepted (for a zip, to each app inside, then the zip is rebuilt; a program cannot be stapled).
 7. **Assess** the result with `spctl`.
 
 The flow refuses to start if no credential profile is selected and points you at the credentials wizard.
@@ -92,14 +96,14 @@ Profiles created outside this app are checked too. They cannot be listed - `nota
 
 The **Actions** menu runs any single step without the full pipeline:
 
-| Action | Tool for an app | Tool for a package |
-|---|---|---|
-| Sign Only | `codesign` | `productsign` |
-| Check Signature | `codesign -dv`, `codesign --verify`, `spctl --assess --type execute` | `pkgutil --check-signature`, `spctl --assess --type install` |
-| Submit | `ditto` then `notarytool submit` | `notarytool submit` |
-| View Log | `notarytool log` | `notarytool log` |
-| Staple | `stapler staple` | `stapler staple` |
-| Validate | `stapler validate`, `spctl` | `stapler validate`, `spctl` |
+| Action | Tool for an app | Tool for a package | Tool for a program | Tool for a zip |
+|---|---|---|---|---|
+| Sign Only | `codesign` | `productsign` | `codesign` | refused: never signed here |
+| Check Signature | `codesign -dv`, `codesign --verify`, `spctl --assess --type execute` | `pkgutil --check-signature`, `spctl --assess --type install` | `codesign -dv`, `codesign --verify`, `spctl --assess --type install` | the contents check, then `spctl` on each app and program |
+| Submit | `ditto` then `notarytool submit` | `notarytool submit` | `ditto` then `notarytool submit` | the contents check, then `notarytool submit` |
+| View Log | `notarytool log` | `notarytool log` | `notarytool log` | `notarytool log` |
+| Staple | `stapler staple` | `stapler staple` | not possible | `stapler staple` on each app, then `ditto` rebuilds the zip |
+| Validate | `stapler validate`, `spctl` | `stapler validate`, `spctl` | `spctl` | `stapler validate` and `spctl` on each app, `spctl` on each program |
 
 ---
 
@@ -111,7 +115,9 @@ The **Actions** menu runs any single step without the full pipeline:
 | `productsign` | Sign an installer package |
 | `pkgutil` | Report a package's signature and notarization ticket |
 | `xar` | Read a package's identifier from its metadata, without expanding the payload |
-| `ditto` | Copy to the output folder; zip an app for submission |
+| `zipinfo` | List a zip's entries, to find "._" files stored inside an app, and to check that a rebuilt zip holds every entry of the original before it replaces it |
+| `file` | Tell a command line program from a library or any other file |
+| `ditto` | Copy to the output folder; zip an app or a program for submission; unpack and rebuild a zip |
 | `xcrun notarytool` | Store credentials, submit, poll, and fetch logs |
 | `xcrun stapler` | Staple and validate the notarization ticket |
 | `spctl` | Gatekeeper assessment |
@@ -123,7 +129,7 @@ The **Actions** menu runs any single step without the full pipeline:
 
 Notarize is an OMC 5.1 applet. The OMC framework handles the app lifecycle, the per-target document window, file dialogs, drag-and-drop, and the credential sheet. The UI is defined declaratively in ActionUI JSON. All business logic runs as POSIX shell scripts in `Contents/Resources/Scripts/`, with shared functions in `lib.notarize.sh` and command routing declared in `Contents/Resources/Command.json`. Per-target settings (identity, entitlements, credential profile, output folder) are remembered between runs.
 
-Everything that differs between an app and a package is decided by one function, `target_kind_of`, which returns `app` or `pkg` for a path; the handlers branch on that rather than each guessing from the extension. The two kinds keep separate default identities in preferences, because a Developer ID Application certificate and a Developer ID Installer certificate are not interchangeable - and an installer certificate is not even valid for the `codesigning` keychain policy, so the two are looked up under different policies.
+Everything that differs between the kinds of target is decided by one function, `target_kind_of`, which returns `app`, `pkg`, `tool` or `zip` for a path; the handlers branch on that rather than each guessing from the extension. The two kinds keep separate default identities in preferences, because a Developer ID Application certificate and a Developer ID Installer certificate are not interchangeable - and an installer certificate is not even valid for the `codesigning` keychain policy, so the two are looked up under different policies.
 
 ---
 

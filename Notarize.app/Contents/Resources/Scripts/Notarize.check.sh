@@ -13,7 +13,16 @@ fi
 clear_log
 set_status "Inspecting signature..."
 append_log "=== Inspect: $target ==="
-if [ "$(target_kind_of "$target")" = "pkg" ]; then
+kind="$(target_kind_of "$target")"
+if [ "$kind" = "zip" ]; then
+    # What the pipeline checks before an upload, then what Gatekeeper says
+    # about the contents as they unpack now.
+    check_zip_contents "$target"
+    validate_zip "$target"
+    set_status "Signature inspection complete."
+    exit 0
+fi
+if [ "$kind" = "pkg" ]; then
     # codesign knows nothing about a flat package; pkgutil reports its signature
     # and, once notarized, the notary ticket as well.
     run_pkg_signature_check "$target"
@@ -29,6 +38,10 @@ else
 fi
 run_spctl "$target"
 append_log "Staple status:"
-sout="$("$xcrun_tool" stapler validate "$target" 2>&1)"
-append_log "$sout"
+if [ "$kind" = "tool" ]; then
+    append_log "A program outside a bundle has nowhere to hold a ticket; Gatekeeper looks it up online."
+else
+    sout="$("$xcrun_tool" stapler validate "$target" 2>&1)"
+    append_log "$sout"
+fi
 set_status "Signature inspection complete."
